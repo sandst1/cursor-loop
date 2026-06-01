@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs, MAIN_HELP, type RunCommand } from "./args.js";
 import { loadPrompt, renderPrompt } from "./prompt.js";
@@ -60,15 +61,25 @@ async function run(command: RunCommand): Promise<void> {
       console.log(`task: ${task.text} (${taskFile}:${task.line})`);
     }
 
+    const outputDir = resolve(cwd, "cursor-loop-output");
+    await mkdir(outputDir, { recursive: true });
+    const replyFile = resolve(outputDir, `reply-${iteration}.md`);
+    let replyBuffer = "";
+
     const outcome = await runFreshAgent({
       prompt: renderedPrompt,
       apiKey,
       model: command.model,
       cwd,
-      stream: (text) => process.stdout.write(text),
+      stream: (text) => {
+        process.stdout.write(text);
+        replyBuffer += text;
+      },
     });
 
     process.stdout.write("\n");
+    await writeFile(replyFile, replyBuffer, "utf8");
+    console.log(`Reply saved to: ${replyFile}`);
 
     if (outcome.kind === "startup-error") {
       console.error(`Cursor SDK startup failed: ${outcome.error.message}`);
@@ -127,19 +138,35 @@ function formatResult(result: unknown): string {
     return String(result);
   }
 
-  const maybeResult = (result as { result?: unknown }).result;
-  const maybeStatus = (result as { status?: unknown }).status;
+  const r = result as Record<string, unknown>;
+  const status = r["status"];
   const parts: string[] = [];
 
-  if (typeof maybeStatus === "string") {
-    parts.push(`status: ${maybeStatus}`);
+  if (typeof status === "string") {
+    parts.push(status === "error" ? "Agent run ended with an error." : `status: ${status}`);
   }
 
-  if (typeof maybeResult === "string" && maybeResult.trim().length > 0) {
-    parts.push(maybeResult.trim());
+  for (const key of ["message", "reason", "errorMessage", "result", "error"] as const) {
+    const val = r[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      parts.push(val.trim());
+      break;
+    }
+    if (val && typeof val === "object") {
+      const nested = (val as Record<string, unknown>)["message"];
+      if (typeof nested === "string" && nested.trim().length > 0) {
+        parts.push(nested.trim());
+        break;
+      }
+    }
   }
 
-  return parts.length > 0 ? parts.join("\n") : JSON.stringify(result, null, 2);
+  if (parts.length <= 1) {
+    const serialized = JSON.stringify(result, null, 2);
+    if (serialized !== "{}") parts.push(serialized);
+  }
+
+  return parts.length > 0 ? parts.join("\n") : "Agent run failed (no details returned by the SDK).";
 }
 
 function formatStatus(result: unknown): string | undefined {
